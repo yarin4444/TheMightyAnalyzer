@@ -51,9 +51,9 @@ def analyze_video(
     )
     annotations.extend(crowd_annotations)
     
-    # Crosswalk detection
-    crosswalk_annotations = detect_crosswalk_segments(video_path, time_sync, config)
-    annotations.extend(crosswalk_annotations)
+    # Crosswalk detection (classical, not validated on the pilot footage: opt-in)
+    if getattr(config, "crosswalk_annotations", False):
+        annotations.extend(detect_crosswalk_segments(video_path, time_sync, config))
     
     # Compute summary metrics
     metrics = compute_video_metrics(annotations)

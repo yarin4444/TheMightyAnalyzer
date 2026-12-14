@@ -149,8 +149,19 @@ class WalkabilityGUI(tk.Tk):
         self._clap_win_end   = DoubleVar(value=VIDEO_CONFIG.clap_search_window_end)
         self._clap_skip      = DoubleVar(value=VIDEO_CONFIG.clap_skip_initial_s)
         self._clap_k         = DoubleVar(value=VIDEO_CONFIG.clap_energy_threshold_multiplier)
+        self._clap_visual    = BooleanVar(value=VIDEO_CONFIG.clap_visual_check)
+        self._clap_vis_req   = BooleanVar(value=VIDEO_CONFIG.clap_require_visual)
+        self._clap_vis_tol   = DoubleVar(value=VIDEO_CONFIG.clap_visual_window_before_s)
         self._ref_clap_start = StringVar(value="")
         self._ref_clap_end   = StringVar(value="")
+        # Manual sync correction (sync_override.json in the recording folder)
+        self._ov_delta  = StringVar(value="")
+        self._ov_t0     = StringVar(value="")
+        self._ov_t1     = StringVar(value="")
+        self._ov_note   = StringVar(value="")
+        self._ov_ev_vid = StringVar(value="")
+        self._ov_ev_sen = StringVar(value="")
+        self._ov_status = StringVar(value="No recording loaded.")
         self._sync_thread: threading.Thread | None = None
 
         # Scoring vars per-module / per-metric built dynamically
@@ -406,6 +417,7 @@ class WalkabilityGUI(tk.Tk):
 
         self._scoring_frame.bind("<Configure>", _on_frame_configure)
         canvas.bind("<Configure>", _on_canvas_configure)
+        self._scoring_canvas = canvas
         canvas.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(-1 * (e.delta // 120), "units"))
 
         self._build_scoring_content()
@@ -484,7 +496,20 @@ class WalkabilityGUI(tk.Tk):
     # ------------------------------------------------------------------
 
     def _build_advanced_tab(self) -> None:
-        f = self._tab_advanced
+        canvas = tk.Canvas(self._tab_advanced, bg=BG, highlightthickness=0)
+        vsb = ttk.Scrollbar(self._tab_advanced, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        f = tk.Frame(canvas, bg=BG)
+        win = canvas.create_window((0, 0), window=f, anchor="nw")
+        f.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfig(win, width=e.width))
+
+        def _wheel_to(c):
+            return lambda e: c.bind_all("<MouseWheel>", lambda ev: c.yview_scroll(-1 * (ev.delta // 120), "units"))
+        canvas.bind("<Enter>", _wheel_to(canvas))
+        canvas.bind("<Leave>", lambda e: getattr(self, "_scoring_canvas", None) and _wheel_to(self._scoring_canvas)(e))
         f.columnconfigure(1, weight=1)
         row = 0
 
@@ -547,9 +572,64 @@ class WalkabilityGUI(tk.Tk):
         row += 1
         _row("Clap threshold (× σ):", self._clap_k, row, "Accept the clap above μ_E + k·σ_E. Default: 5")
         row += 1
+        ttk.Checkbutton(
+            f, text="Visual check: the clap sound must coincide with the hands meeting in the video",
+            variable=self._clap_visual,
+        ).grid(row=row, column=0, columnspan=3, sticky="w", padx=PAD*2, pady=4)
+        row += 1
+        ttk.Checkbutton(
+            f, text="Reject the clap when no sound is visually confirmed (otherwise use the strongest sound)",
+            variable=self._clap_vis_req,
+        ).grid(row=row, column=0, columnspan=3, sticky="w", padx=PAD*2, pady=4)
+        row += 1
+        _row("Hands-approach window before sound (s):", self._clap_vis_tol, row, "The hands must converge within this time before the sound (or 0.1 s after). Default: 0.35")
+        row += 1
         _row("Reference start clap (s, optional):", self._ref_clap_start, row, "For 'Verify sync' only: clap time read from the video, e.g. 13")
         row += 1
         _row("Reference end clap (s, optional):", self._ref_clap_end, row, "For 'Verify sync' only: e.g. 777 (12:57)")
+        row += 1
+
+        ttk.Separator(f, orient="horizontal").grid(
+            row=row, column=0, columnspan=3, sticky="ew", padx=PAD*2, pady=PAD,
+        )
+        row += 1
+        tk.Label(f, text="Manual sync correction (per recording)", bg=BG, font=FONT_H1).grid(
+            row=row, column=0, columnspan=3, sticky="w", padx=PAD*2, pady=(4, 2),
+        )
+        row += 1
+        tk.Label(f, bg=BG, font=FONT_BODY, fg="#64748b", justify="left", text=(
+            "Overrides the automatic result for the recording selected in Setup (data root + route). Saved as "
+            "sync_override.json in that folder,\nused by Run and Verify Sync, and shown as a warning in the report. "
+            "Leave a field empty to keep the automatic value.")).grid(
+            row=row, column=0, columnspan=3, sticky="w", padx=PAD*2, pady=(0, 4),
+        )
+        row += 1
+        _row("Video offset Δ (s):", self._ov_delta, row, "video time = sensor time + Δ")
+        row += 1
+        ev = tk.Frame(f, bg=BG)
+        ev.grid(row=row, column=0, columnspan=3, sticky="w", padx=PAD*2, pady=2)
+        tk.Label(ev, text="…or compute Δ from one event seen in both:  video time (s)", bg=BG, font=FONT_BODY).pack(side="left")
+        ttk.Entry(ev, textvariable=self._ov_ev_vid, width=9, font=FONT_BODY).pack(side="left", padx=4)
+        tk.Label(ev, text="sensor time (s)", bg=BG, font=FONT_BODY).pack(side="left")
+        ttk.Entry(ev, textvariable=self._ov_ev_sen, width=9, font=FONT_BODY).pack(side="left", padx=4)
+        ttk.Button(ev, text="Compute Δ", command=self._ov_compute).pack(side="left", padx=4)
+        row += 1
+        _row("Walk start (sensor s, optional):", self._ov_t0, row, "e.g. the stomp time read from the IMU plot")
+        row += 1
+        _row("Walk end (sensor s, optional):", self._ov_t1, row, "")
+        row += 1
+        tk.Label(f, text="Reason / note:", bg=BG, font=FONT_BODY).grid(row=row, column=0, sticky="w", padx=(PAD*2, 8), pady=4)
+        ttk.Entry(f, textvariable=self._ov_note, width=60, font=FONT_BODY).grid(row=row, column=1, columnspan=2, sticky="w", padx=4)
+        row += 1
+        bb = tk.Frame(f, bg=BG)
+        bb.grid(row=row, column=0, columnspan=3, sticky="w", padx=PAD*2, pady=(4, 2))
+        ttk.Button(bb, text="Load current", command=self._ov_load).pack(side="left", padx=(0, 6))
+        ttk.Button(bb, text="Save correction", command=self._ov_save).pack(side="left", padx=(0, 6))
+        ttk.Button(bb, text="Remove correction", command=self._ov_remove).pack(side="left", padx=(0, 6))
+        row += 1
+        tk.Label(f, textvariable=self._ov_status, bg=BG, font=FONT_BODY, fg="#0f766e", justify="left").grid(
+            row=row, column=0, columnspan=3, sticky="w", padx=PAD*2, pady=(2, PAD*2),
+        )
         row += 1
 
     # ------------------------------------------------------------------
@@ -1044,6 +1124,9 @@ class WalkabilityGUI(tk.Tk):
         VIDEO_CONFIG.clap_search_window_end = float(self._clap_win_end.get())
         VIDEO_CONFIG.clap_skip_initial_s = float(self._clap_skip.get())
         VIDEO_CONFIG.clap_energy_threshold_multiplier = float(self._clap_k.get())
+        VIDEO_CONFIG.clap_visual_check = bool(self._clap_visual.get())
+        VIDEO_CONFIG.clap_require_visual = bool(self._clap_vis_req.get())
+        VIDEO_CONFIG.clap_visual_window_before_s = float(self._clap_vis_tol.get())
 
     def _sync_check_folder(self) -> Path | None:
         """The recording folder to check: Setup data root (+ route), or ask when it holds no sensor CSV."""
@@ -1055,6 +1138,78 @@ class WalkabilityGUI(tk.Tk):
         chosen = filedialog.askdirectory(title="Recording folder (iPhone CSV + GoPro video + optional Polar CSV)",
                                          initialdir=str(cand if cand and cand.is_dir() else _THIS_DIR))
         return Path(chosen) if chosen else None
+
+    def _ov_folder(self) -> Path | None:
+        folder = self._sync_check_folder()
+        if folder is not None:
+            self._ov_status.set(f"Recording: {folder}")
+        return folder
+
+    def _ov_compute(self) -> None:
+        try:
+            d = float(self._ov_ev_vid.get()) - float(self._ov_ev_sen.get())
+        except ValueError:
+            messagebox.showerror("Compute Δ", "Enter the video time and the sensor time of the same event (seconds).")
+            return
+        self._ov_delta.set(f"{d:.3f}")
+
+    def _ov_load(self) -> None:
+        """Fill the fields from sync_override.json, or show the automatic result of the last Verify Sync."""
+        from walkability_analyzer.sensor_processing.anchors import load_override
+        folder = self._ov_folder()
+        if folder is None:
+            return
+        ov = load_override(folder)
+        if ov:
+            for var, key in ((self._ov_delta, "delta_s"), (self._ov_t0, "walk_start_s"), (self._ov_t1, "walk_end_s")):
+                var.set("" if ov.get(key) is None else f"{ov[key]:.3f}")
+            self._ov_note.set(ov.get("note") or "")
+            self._ov_status.set(f"Manual correction loaded from {folder.name} (saved {ov.get('saved')}).")
+            return
+        for var in (self._ov_delta, self._ov_t0, self._ov_t1, self._ov_note):
+            var.set("")
+        sc = Path(self._output_root.get().strip() or _THIS_DIR / "output") / "sync_check" / folder.name / "sync_check.json"
+        if sc.exists():
+            an = json.loads(sc.read_text(encoding="utf-8")).get("anchor") or {}
+            d = an.get("delta")
+            self._ov_status.set(f"No manual correction for {folder.name}. Automatic (last Verify Sync): {an.get('method')}, "
+                                f"Δ = {'—' if d is None else f'{d:+.3f}'} s, walk {an.get('t_stomp_start')}–{an.get('t_stomp_end')} s.")
+        else:
+            self._ov_status.set(f"No manual correction for {folder.name}. Run Verify Sync to see the automatic result.")
+
+    def _ov_save(self) -> None:
+        from walkability_analyzer.sensor_processing.anchors import save_override
+        try:
+            vals = [float(v.get()) if v.get().strip() else None for v in (self._ov_delta, self._ov_t0, self._ov_t1)]
+        except ValueError:
+            messagebox.showerror("Manual sync correction", "Δ and walk start/end must be numbers in seconds (or empty).")
+            return
+        if all(v is None for v in vals):
+            messagebox.showwarning("Manual sync correction", "Nothing to save: fill Δ and/or the walk start/end.")
+            return
+        if vals[1] is not None and vals[2] is not None and vals[2] <= vals[1]:
+            messagebox.showerror("Manual sync correction", "Walk end must be after walk start.")
+            return
+        folder = self._ov_folder()
+        if folder is None:
+            return
+        path = save_override(folder, *vals, note=self._ov_note.get().strip())
+        self._ov_status.set(f"Saved {path}. It is used by the next Run / Verify Sync of {folder.name}.")
+
+    def _ov_remove(self) -> None:
+        from walkability_analyzer.sensor_processing.anchors import OVERRIDE_FILE
+        folder = self._ov_folder()
+        if folder is None:
+            return
+        f = folder / OVERRIDE_FILE
+        if not f.exists():
+            self._ov_status.set(f"No manual correction in {folder.name}.")
+            return
+        if messagebox.askyesno("Remove correction", f"Delete {f.name} from {folder.name}?\nThe automatic sync will be used again."):
+            f.unlink()
+            for var in (self._ov_delta, self._ov_t0, self._ov_t1, self._ov_note):
+                var.set("")
+            self._ov_status.set(f"Removed. {folder.name} uses the automatic sync again.")
 
     def _on_verify_sync(self) -> None:
         if (self._sync_thread and self._sync_thread.is_alive()) or (self._analysis_thread and self._analysis_thread.is_alive()):
@@ -1118,13 +1273,27 @@ def _sync_summary(res: dict) -> list[str]:
     f = lambda x, n=2: "—" if x is None else f"{x:.{n}f}"  # noqa: E731
     out = ["", "─" * 60, "SYNCHRONIZATION CHECK", "─" * 60,
            f"  iPhone   : {ip.get('fs_hz')} Hz, {f(ip.get('duration_s'), 1)} s, gaps>50 ms: {ip.get('gaps_over_50ms')}",
-           f"  Stomps   : start {f(ip.get('stomp_start_s'))} s ({'in' if ip.get('stomp_start_in_window') else 'NOT in'} window), "
-           f"end {f(ip.get('stomp_end_s'))} s ({'in' if ip.get('stomp_end_in_window') else 'NOT in'} window)"]
+           f"  Walk     : start {f(ip.get('stomp_start_s'))} s ({ip.get('walk_start_source')}), "
+           f"end {f(ip.get('stomp_end_s'))} s ({ip.get('walk_end_source')})"]
     if v.get("file"):
         out += [f"  Video    : {v['file']}",
                 f"  Claps    : start {f(c.get('t_start'))} s ({f(c.get('start_energy_ratio'), 1)}× thr), "
-                f"end {f(c.get('t_end'))} s ({f(c.get('end_energy_ratio'), 1)}× thr)  [{c.get('method')}]",
-                f"  Offset Δ : {f(v.get('delta_start_anchor_s'), 3)} s   (video time = sensor time + Δ)"]
+                f"end {f(c.get('t_end'))} s ({f(c.get('end_energy_ratio'), 1)}× thr)  [{c.get('method')}]"]
+        for k in ("start", "end"):
+            if f"{k}_visual_confirmed" in c:
+                vis = c.get(f"{k}_visual") or {}
+                out.append(f"  Hands meet ({k}): {f(vis.get('t_hands'))} s, sound {1000 * vis['lag_s']:+.0f} ms"
+                           if c[f"{k}_visual_confirmed"] else
+                           f"  Hands meet ({k}): NOT confirmed ({len(c.get(f'{k}_visual_checks') or [])} audio candidates checked)")
+        an = res.get("anchor") or {}
+        out += [f"  Offset Δ : {f(v.get('delta_s'), 3)} s   (video time = sensor time + Δ)  [{an.get('method')}]"]
+        if an.get("delta_onset") is not None:
+            out.append(f"  Walking-onset estimate of Δ: {an['delta_onset']:+.2f} s (independent check, about ±1 s)")
+        out += [f"  Rejected: {r}" for r in an.get("rejected") or []]
+        if an.get("automatic"):
+            au = an["automatic"]
+            out.append(f"  MANUAL OVERRIDE in use (automatic: {au.get('method')}, Δ = {f(au.get('delta'), 3)} s)"
+                       + (f" — {an['override_note']}" if an.get("override_note") else ""))
         for k in ("start", "end"):
             if f"reference_clap_{k}_s" in v:
                 out.append(f"  Reference {k} clap {v[f'reference_clap_{k}_s']} s → detected − reference = {v[f'clap_{k}_minus_reference_s']:+.2f} s")

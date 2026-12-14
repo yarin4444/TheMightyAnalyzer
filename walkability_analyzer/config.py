@@ -28,10 +28,15 @@ class SensorConfig:
     """Configuration for sensor data processing."""
     
     # Stomp detection parameters
-    stomp_search_window_start: float = 5.0  # seconds from start
-    stomp_search_window_end: float = 5.0  # seconds from end
+    stomp_search_window_start: float = 30.0  # seconds from start (pilot stomps at 3-14 s)
+    stomp_search_window_end: float = 30.0  # seconds from end
     stomp_threshold_multiplier: float = 3.0  # N * std above mean
     min_stomp_prominence: float = 5.0  # minimum peak prominence
+    stomp_max_candidates: int = 5  # per window, strongest first
+    stomp_pair_tolerance_s: float = 0.15  # |clap interval - stomp interval| for a verified two-pair alignment (pilot: -3..139 ms)
+    stomp_pair_audio_tolerance_s: float = 0.05  # same, when the end clap is heard but not visually confirmed (pilot: 10, 13 ms)
+    onset_bias_s: float = 1.37  # Delta - (video walking onset - IMU walking onset), pilot mean (SD 0.53 s)
+    onset_tolerance_s: float = 2.0  # single-pair anchors further than this from the onset estimate are rejected
     
     # Step detection parameters
     step_peak_distance: float = 0.3  # minimum seconds between steps
@@ -77,8 +82,16 @@ class VideoConfig:
     clap_search_window_end: float = 30.0  # seconds from end
     clap_highpass_hz: float = 2000.0  # claps are broadband; removes traffic/wind energy (0 = off)
     clap_skip_initial_s: float = 1.0  # ignore the camera start beep
+    clap_max_candidates: int = 5  # audio peaks per window checked against the video, strongest first
+    clap_visual_check: bool = True  # the sound must coincide with the hands meeting in the video
+    clap_require_visual: bool = True  # reject the clap if no audio candidate is visually confirmed
+    clap_visual_window_before_s: float = 0.35  # hands approach within this time before the sound ...
+    clap_visual_window_after_s: float = 0.10  # ... or this time after it
+    clap_visual_min_convergence: float = 0.15  # frame widths / s (pilot claps 0.20-1.22, walking < 0)
+    clap_visual_max_common_ratio: float = 0.6  # whole-camera sideways motion / convergence (claps <= 0.48)
     
     # Video analysis parameters
+    crosswalk_annotations: bool = False  # classical zebra detector, unvalidated (old rule flagged 80 % of P04 frames)
     frame_sample_rate: float = 1.0  # analyze one frame per second (classical CV)
     sam2_frame_sample_rate: float = 0.2  # frames/sec when SAM2 is active (~1 per 5 s, much cheaper on CPU)
     sam2_input_max_width: int = 640  # resize frames to at most this width before SAM2 (speeds up encoder)

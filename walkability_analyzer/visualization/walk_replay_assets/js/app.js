@@ -76,6 +76,13 @@ $('#metaLine').textContent = `${META.location || ''} · route ${META.route_id} �
 $('#vidSync').textContent = !GP.available ? 'no video' : VID.synced ? `sync: stomp-clap, Δ = ${VID.delta.toFixed(2)} s (t_v = t + Δ)${GP.sync.suspect ? ' — SUSPECT, verify visually' : ''}${GP.proxy ? ' · H.264 proxy' : ''}` : 'NOT synchronized';
 refreshTheme(); initVideo(); initMap(); buildStatus(); buildLog(); buildScore(); buildPhys(); buildConfig(); buildSummary();
 setView(T0, Math.min(T1, T0 + Math.max(60, Math.min(180, D))));
-// deep link: report.html#tab=timeline&t=320
-(() => { const q = new URLSearchParams(location.hash.slice(1)); if (TABS.includes(q.get('tab'))) setTab(q.get('tab')); if (q.has('t')) seek(+q.get('t')); else seek(T0); })();
+// deep link: report.html#tab=timeline&t=320&w=20&theme=light&view=full (also applied when only the hash changes)
+function applyHash(first) { const q = new URLSearchParams(location.hash.slice(1));
+  if (first && q.get('theme') === 'light') toggleTheme();
+  if (!first && S.playing) setPlaying(false);
+  if (TABS.includes(q.get('tab'))) setTab(q.get('tab')); if (q.has('t')) seek(+q.get('t')); else if (first) seek(T0);
+  if (q.has('t') && q.has('w')) setView(+q.get('t') - q.get('w') / 2, +q.get('t') + q.get('w') / 2);
+  if (q.get('view') === 'full') setView(T0, T1); }
+applyHash(true);
+window.addEventListener('hashchange', () => applyHash(false));
 requestAnimationFrame(loop);

@@ -8,7 +8,7 @@ from typing import Optional, Tuple
 
 import cv2
 import numpy as np
-from scipy.signal import butter, sosfiltfilt
+from scipy.signal import butter, find_peaks, sosfiltfilt
 
 from walkability_analyzer.config import VIDEO_CONFIG
 from walkability_analyzer.data_structures import TimeSync
@@ -94,9 +94,10 @@ def clap_energy(audio: np.ndarray, sr: int, highpass_hz: float = 0.0) -> Tuple[n
 def detect_claps_detailed(video_path: Path, config: Optional[object] = None) -> dict:
     """Clap detection with diagnostics.
 
-    Within each search window the strongest energy frame is taken as the clap and accepted when it exceeds
-    mu_E + k*sigma_E of the whole (high-passed) recording. Street noise is mostly low-frequency, so the
-    high-pass makes the clap the dominant transient (verified on P04: claps at 13.68 s and 777.29 s).
+    Within each search window the energy peaks above mu_E + k*sigma_E of the whole (high-passed) recording are
+    clap candidates, strongest first. Street noise is mostly low-frequency, so the high-pass makes the clap the
+    dominant transient (verified on P04: claps at 13.68 s and 777.29 s). With ``clap_visual_check`` a candidate is
+    accepted only when the hands come together in the video at the time of the sound (clap_visual.py).
     """
     if config is None:
         config = VIDEO_CONFIG
@@ -115,37 +116,75 @@ def detect_claps_detailed(video_path: Path, config: Optional[object] = None) -> 
     if len(energy) == 0:
         return info
     info["highpass_hz"] = hp
-    return pick_claps(time, energy, config, info)
+    confirm = None
+    if getattr(config, "clap_visual_check", False):
+        from walkability_analyzer.video_processing.clap_visual import visual_clap_check
+
+        def confirm(t):
+            return visual_clap_check(video_path, t, config)
+    return pick_claps(time, energy, config, info, confirm=confirm)
 
 
-def pick_claps(time: np.ndarray, energy: np.ndarray, config, info: Optional[dict] = None) -> dict:
-    """Strongest energy frame per search window, accepted above mu_E + k*sigma_E of the whole recording."""
+def pick_claps(time: np.ndarray, energy: np.ndarray, config, info: Optional[dict] = None, confirm=None) -> dict:
+    """Clap per search window from the energy peaks above mu_E + k*sigma_E of the whole recording.
+
+    Without ``confirm`` the strongest peak is taken. With ``confirm(t) -> dict(confirmed=...)`` the candidates are
+    checked strongest first and the first visually confirmed one is taken.
+    """
     info = info if info is not None else {"t_start": None, "t_end": None, "start_in_window": False, "end_in_window": False}
     threshold = energy.mean() + config.clap_energy_threshold_multiplier * energy.std()
     info.update(threshold=float(threshold), duration_s=float(time[-1]))
 
     skip = getattr(config, "clap_skip_initial_s", 0.0)
-    win_s = (time >= skip) & (time < config.clap_search_window_start)
-    win_e = time > time[-1] - config.clap_search_window_end
-    peaks = np.where(energy > threshold)[0]
+    hop = float(np.median(np.diff(time))) if len(time) > 1 else 0.01
+    peaks, _ = find_peaks(np.r_[0.0, energy, 0.0], height=threshold, distance=max(1, int(round(0.3 / hop))))
+    peaks = peaks - 1
+    n_max = getattr(config, "clap_max_candidates", 5)
+    require = confirm is not None and getattr(config, "clap_require_visual", True)
 
-    for key, win, fallback in (("start", win_s, peaks[:1]), ("end", win_e, peaks[-1:])):
-        idx = np.where(win)[0]
-        best = idx[np.argmax(energy[idx])] if len(idx) else None
-        if best is not None and energy[best] > threshold:
-            info[f"t_{key}"], info[f"{key}_in_window"] = float(time[best]), True
-            info[f"{key}_energy_ratio"] = float(energy[best] / threshold)
-        elif len(fallback):
-            info[f"t_{key}"] = float(time[fallback[0]])
-            logger.warning(f"{key.capitalize()} clap not found in its {config.clap_search_window_start if key == 'start' else config.clap_search_window_end:.0f} s "
-                           f"search window, using the {'first' if key == 'start' else 'last'} peak above threshold")
+    for key, win_mask in (("start", (time >= skip) & (time < config.clap_search_window_start)),
+                          ("end", time > time[-1] - config.clap_search_window_end)):
+        win_len = config.clap_search_window_start if key == "start" else config.clap_search_window_end
+        cands = sorted(peaks[win_mask[peaks]], key=lambda i: -energy[i])[:n_max]
+        in_window = bool(len(cands))
+        info[f"{key}_audio_candidates"] = [round(float(time[i]), 3) for i in cands]
+        if not cands and len(peaks):
+            cands = [peaks[0] if key == "start" else peaks[-1]]
+            logger.warning(f"{key.capitalize()} clap not found in its {win_len:.0f} s search window, "
+                           f"using the {'first' if key == 'start' else 'last'} peak above threshold")
+        chosen, checks = None, []
+        for i in cands:
+            if confirm is None:
+                chosen = i
+                break
+            chk = confirm(float(time[i]))
+            chk["energy_ratio"] = round(float(energy[i] / threshold), 2)
+            checks.append(chk)
+            if chk.get("confirmed"):
+                chosen = i
+                break
+        if confirm is not None:
+            info[f"{key}_visual_checks"] = checks
+            info[f"{key}_visual_confirmed"] = chosen is not None
+            if chosen is not None:
+                info[f"{key}_visual"] = checks[-1]
+            elif cands:
+                logger.warning(f"{key.capitalize()} clap: none of {len(cands)} audio candidate(s) coincides with the hands "
+                               f"meeting in the video{' - clap rejected' if require else ' - using the strongest sound'}")
+                if not require:
+                    chosen = cands[0]
+        if chosen is not None:
+            info[f"t_{key}"] = float(time[chosen])
+            info[f"{key}_in_window"] = in_window
+            info[f"{key}_energy_ratio"] = float(energy[chosen] / threshold)
 
-    if info["t_start"] is None or info["t_end"] is None:
-        logger.warning("Clap detection failed (no energy frame above threshold)")
-        info["t_start"] = info["t_end"] = None
+    if info["t_start"] is None:
+        logger.warning("Start clap not detected" + (" (no visually confirmed candidate)" if require else ""))
         return info
-    logger.info(f"Detected claps: start={info['t_start']:.2f}s, end={info['t_end']:.2f}s "
-                f"(high-pass {info.get('highpass_hz', 0):.0f} Hz, threshold {threshold:.4f})")
+    end = f"{info['t_end']:.2f}s" if info["t_end"] is not None else "none"
+    logger.info(f"Detected claps: start={info['t_start']:.2f}s, end={end} "
+                f"(high-pass {info.get('highpass_hz', 0):.0f} Hz, threshold {threshold:.4f}"
+                f"{', visually confirmed' if confirm is not None else ''})")
     return info
 
 
@@ -215,6 +254,37 @@ def _detect_claps_from_video_frames(
     except Exception as e:
         logger.error(f"Failed to detect claps from video frames: {e}")
         return None, None
+
+
+def video_walk_onset(video_path: Path, t_after: float = 0.0, t_max: float = 70.0) -> Optional[float]:
+    """Time the camera wearer starts walking after t_after: median optical flow (5 frames/s, 160 px wide) rises
+    to half its walking level (40-70 s) and stays there for 4 s."""
+    import av
+    from walkability_analyzer.sensor_processing.anchors import walk_onset
+
+    ts, ms = [], []
+    try:
+        with av.open(str(video_path)) as c:
+            s = c.streams.video[0]
+            prev, nxt = None, 0.0
+            for fr in c.decode(s):
+                t = float(fr.pts * s.time_base)
+                if t < nxt:
+                    continue
+                if t > t_max:
+                    break
+                g = cv2.resize(fr.to_ndarray(format="gray"), (160, 90), interpolation=cv2.INTER_AREA)
+                if prev is not None:
+                    f = cv2.calcOpticalFlowFarneback(prev, g, None, 0.5, 2, 9, 2, 5, 1.1, 0)
+                    ts.append(t)
+                    ms.append(float(np.median(np.hypot(f[..., 0], f[..., 1]))))
+                prev, nxt = g, t + 0.2
+    except Exception as e:
+        logger.warning(f"Video walking onset failed: {e}")
+        return None
+    t, m = np.array(ts), np.convolve(ms, np.ones(5) / 5, mode="same")
+    ref = (t > 40) & (t < t_max)
+    return walk_onset(t, m, float(np.median(m[ref])), t_min=t_after) if ref.any() else None
 
 
 def create_time_sync(

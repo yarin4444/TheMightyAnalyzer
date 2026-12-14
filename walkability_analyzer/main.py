@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional
 import pandas as pd
 
 from walkability_analyzer.config import SENSOR_CONFIG, SCORING_CONFIG, VIDEO_CONFIG
-from walkability_analyzer.data_structures import RouteData, PhysiologyMode, PhysiologyResult, SegmentAnnotation
+from walkability_analyzer.data_structures import RouteData, PhysiologyMode, PhysiologyResult, SegmentAnnotation, TimeSync
 from walkability_analyzer.io_utils import discover_routes, load_route
 from walkability_analyzer.sensor_processing import gait
 from walkability_analyzer.sensor_processing import (
@@ -153,17 +153,33 @@ def process_recording(
     # Update the recording's dataframe
     recording.df = df
     
-    # Detect stomps
-    t_start, t_end = detect_stomps(
-        df["acc_mag"],
-        recording.sampling_rate,
-        SENSOR_CONFIG
+    # Claps first: the stomp pair is chosen to match them (sensor_processing/anchors.py)
+    clap_info = None
+    d_onset = None
+    if process_video and route_data.video_path:
+        try:
+            from walkability_analyzer.video_processing.sync import detect_claps_detailed, video_walk_onset
+            clap_info = detect_claps_detailed(route_data.video_path, VIDEO_CONFIG)
+            if clap_info.get("t_start") is not None or clap_info.get("t_end") is not None:
+                from walkability_analyzer.sensor_processing.anchors import onset_delta
+                d_onset = onset_delta(df["acc_mag"], recording.sampling_rate,
+                                      video_walk_onset(route_data.video_path, clap_info.get("t_start") or 0.0))
+        except Exception as e:
+            logger.error(f"Clap detection failed: {e}", exc_info=True)
+    from walkability_analyzer.sensor_processing.anchors import (
+        apply_override, describe, load_override, resolve_anchors, stomp_candidates,
     )
-    
-    if t_start is None or t_end is None:
-        logger.warning(f"Failed to detect stomps for {recording.recording_id}, using full recording")
-        t_start = df.index[0]
-        t_end = df.index[-1]
+    anchor = resolve_anchors(stomp_candidates(df["acc_mag"], recording.sampling_rate, SENSOR_CONFIG),
+                             (clap_info or {}).get("t_start"), (clap_info or {}).get("t_end"), SENSOR_CONFIG, d_onset,
+                             (clap_info or {}).get("end_audio_candidates"))
+    src = (recording.metadata or {}).get("source_file")
+    if src:
+        anchor = apply_override(anchor, load_override(Path(src).parent),
+                                (clap_info or {}).get("t_start"), (clap_info or {}).get("t_end"))
+    for line in describe(anchor):
+        logger.info(f"Sync {line}")
+    clap_info = {**(clap_info or {}), "anchor": anchor}
+    t_start, t_end = anchor["t_stomp_start"], anchor["t_stomp_end"]
     
     # Extract walking segment
     walking_segment = extract_walking_segment(df, t_start, t_end)
@@ -226,22 +242,13 @@ def process_recording(
     video_annotations = None
     video_env_windows = None   # per-window env dicts from pipeline CSV (preferred for OWI)
     time_sync = None
-    clap_info = None
     if process_video and route_data.video_path:
         try:
             logger.info(f"Processing video: {route_data.video_path}")
-            
-            # Detect claps in video
-            from walkability_analyzer.video_processing.sync import detect_claps_detailed
-            clap_info = detect_claps_detailed(route_data.video_path, VIDEO_CONFIG)
-            t_clap_start, t_clap_end = clap_info["t_start"], clap_info["t_end"]
-            
-            if t_clap_start is not None and t_clap_end is not None:
-                # Create time sync
-                time_sync = create_time_sync(
-                    t_clap_start, t_clap_end,
-                    t_start, t_end
-                )
+
+            if anchor["delta"] is not None:
+                # single offset, video = sensor + Delta (alpha = 1), from the verified stomp-clap anchor
+                time_sync = TimeSync(a=1.0, b=-anchor["delta"])
                 
                 # Analyze video content
                 video_annotations, video_metrics = analyze_video(

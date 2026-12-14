@@ -62,6 +62,8 @@ function buildConfig() { const m = CFG.modules, src = SRC, g = src.gopro;
       ['GoPro', g.available ? `${esc(g.file)}${g.proxy ? ' → H.264 proxy' : ''} · ${esc(g.codec)} ${g.width}×${g.height} · ${f2(g.fps)} fps` : 'not available'],
       ['GoPro sync', g.available && VID.synced ? `stomp-clap start anchor: t<sub>v</sub> = t + Δ, Δ = ${VID.delta.toFixed(3)} s (α = 1)` : g.available ? 'not synchronized' : '—'],
       ['clap anchors (video)', g.available && ok(g.sync?.clap_start_s) ? `start ${f2(g.sync.clap_start_s)} s (${f1(g.sync.clap_start_ratio)}× thr) · end ${f2(g.sync.clap_end_s)} s (${f1(g.sync.clap_end_ratio)}× thr) · ${esc(g.sync.clap_method)}, high-pass ${g.sync.clap_highpass_hz} Hz` : '—'],
+      ['hands meet (video)', g.available && g.sync?.clap_start_visual?.confirmed != null ? ['start', 'end'].map(k => { const v = g.sync[`clap_${k}_visual`];
+        return v.confirmed ? `${k} ${f2(v.t_hands)} s (sound ${v.lag_s >= 0 ? '+' : ''}${(v.lag_s * 1000).toFixed(0)} ms after the hands' fastest approach)` : `${k} not confirmed`; }).join(' · ') : '—'],
       ['pipeline video mapping', g.available && ok(g.sync?.pipeline_a) ? `t = ${g.sync.pipeline_a} · t<sub>v</sub> + ${g.sync.pipeline_b}` : '—']])) +
     card('Processing parameters (thesis Table 5)', tbl(CFG.parameters.map(([n, v, impl]) => [`${esc(n)}<br><span class="hint">${esc(impl)}</span>`, esc(v)]), 'wide')) +
     card(`Data-quality warnings (${DATA.warnings.length})`, DATA.warnings.map(w => `<div class="warnitem">⚠ ${esc(w)}</div>`).join('') || '<span class="hint">none</span>'); }

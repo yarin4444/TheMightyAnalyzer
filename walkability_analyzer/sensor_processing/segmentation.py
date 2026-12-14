@@ -58,7 +58,7 @@ def detect_stomps(
     start_candidates = peaks[acc_filtered.index[peaks] < search_window_start]
     
     if len(start_candidates) > 0:
-        start_peak_idx = start_candidates[0]
+        start_peak_idx = start_candidates[np.argmax(acc_filtered.iloc[start_candidates].to_numpy())]
         t_start = acc_filtered.index[start_peak_idx]
     else:
         # Take the first peak
@@ -71,7 +71,7 @@ def detect_stomps(
     end_candidates = peaks[acc_filtered.index[peaks] > (total_duration - search_window_end)]
     
     if len(end_candidates) > 0:
-        end_peak_idx = end_candidates[-1]
+        end_peak_idx = end_candidates[np.argmax(acc_filtered.iloc[end_candidates].to_numpy())]
         t_end = acc_filtered.index[end_peak_idx]
     else:
         # Take the last peak

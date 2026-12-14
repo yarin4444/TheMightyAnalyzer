@@ -137,9 +137,36 @@ The **Video Synchronization (stomp-clap)** section sets the clap detection used 
 | **Start / End clap search window (s)** | `30` / `30` | The strongest clap within this time from the video start / before the video end is used |
 | **Skip video start (s)** | `1` | Ignores the camera start beep |
 | **Clap threshold (× σ)** | `5` | The clap must exceed μ_E + k·σ_E of the whole recording |
+| **Visual check** | on | Audio peaks above the threshold (up to 5 per window, strongest first) are accepted only when the two hands come together in the video at the same time (optical-flow convergence of the forearms, camera steady) |
+| **Reject the clap when no sound is visually confirmed** | on | Off = fall back to the strongest sound (with a report warning) |
+| **Hands-approach window before sound (s)** | `0.35` | The two forearms must converge (optical flow ≥ 0.15 frame widths/s, camera steady) between this time before the sound and 0.1 s after it. Calibrated on 12 pilot recordings: all 16 visible claps pass, walking and phone handling fail |
 | **Reference start / end clap (s)** | empty | Optional clap times read from the video, used only by **Verify Sync…** to report the difference |
 
 For most test runs, the defaults are appropriate.
+
+**How the offset Δ is chosen** (`sensor_processing/anchors.py`, shown as *GoPro sync* in the report). Stomp candidates are the
+strongest acceleration peaks in the first and last 30 s of the phone recording. In order of reliability:
+
+1. **Two pairs (interval check)** — both claps are confirmed and a start/end stomp pair has the same interval as the claps
+   (within 0.25 s). This verifies the alignment; the interval difference is reported (pilot: −3 to +139 ms).
+2. **Start pair** (or **end pair**) — one stomp-clap pair. Accepted only if it agrees within 2 s with the walking-onset
+   estimate (below); a contradicting pair is rejected and listed in the warnings.
+3. **Walking onset (approximate, about ±1 s)** — no usable stomp: Δ = video walking onset − IMU walking onset + 1.37 s
+   (bias measured on 9 pilot recordings, SD 0.53 s). Events shorter than a few seconds should not be read against the video.
+
+The walking segment starts/ends at the matched stomps; when a stomp is missing it is placed from the clap via Δ, and the
+report says so. Automatic video cues for "did the walker pause" (optical-flow magnitude, step-frequency camera bounce) were
+tested on P04 and did not separate a 2 s stop from walking, so candidate events are confirmed by the analyst in Walk Replay.
+
+**Manual sync correction** (Advanced tab, bottom). When Verify Sync or the report shows a wrong offset, the engineer can set it
+by hand for the recording selected in Setup:
+
+1. **Load current** shows the existing correction, or the automatic result of the last Verify Sync.
+2. Type **Δ** directly, or read one event in both recordings (e.g. the clap frame in the video at 13.68 s and the stomp in the
+   IMU plot at 3.59 s) and press **Compute Δ** (Δ = video time − sensor time).
+3. Optionally set the **walk start/end** (sensor seconds) and a **reason**.
+4. **Save correction** writes `sync_override.json` into the recording folder. Run and Verify Sync then use it, and the report
+   shows a *MANUAL sync correction* warning with the automatic value next to it. **Remove correction** restores the automatic sync.
 
 **Verify Sync…** (bottom bar) checks one recording folder (iPhone CSV + GoPro video + optional Polar CSV): stomps, claps and the
 video offset Δ, whether the phone also recorded the end clap (drift), the Polar start-time alignment and its speed cross-check.

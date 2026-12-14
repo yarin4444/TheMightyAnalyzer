@@ -170,6 +170,24 @@ OpenStreetMap and CARTO tile servers are not used because they reject pages open
   If the video is not found, use **Load video…** in the GoPro panel.
 - Generate the previous static report instead with `--report-style classic` (CLI) or *Report: classic* (GUI).
 
+### Pilot series (batch) and synchronization check
+
+```bash
+python scripts/run_pilot_batch.py "D:/<series>" --stage all          # sync checks + full pipeline, no SAM2
+python scripts/run_pilot_batch.py "D:/<series>" --stage analyze --sam2  # SAM2 video metrics (~30 min / recording)
+```
+
+One folder per participant (iPhone CSV + GoPro MP4 + Polar CSV). Output in `output/or_yarden_pilot/`:
+per-recording Walk Replay reports and a candidate review sheet (`*_candidate_review.html`), `sync_check/<Pxx>/`
+(JSON, figure, clap and stop frame sheets), `series_summary.csv` (one row per recording: data quality, how the
+video was aligned, gait, candidate events, heart rate) and `series_candidates.csv` (one row per GNSS candidate,
+with an empty `analyst_class` column for the video review).
+
+The video offset Δ is chosen in `sensor_processing/anchors.py`: a visually confirmed clap (the sound must coincide
+with the two hands coming together in the video) is matched to an IMU stomp; when both start and end pairs exist,
+their intervals must agree (verified alignment); a single pair must agree with the walking-onset estimate; without
+any usable stomp the walking onset gives an approximate Δ (about ±1 s), flagged in the report. See the GUI guide.
+
 ## Walkability Score (OWI v1 Modular)
 
 The Open Walkability Index (0–100) combines three modules:

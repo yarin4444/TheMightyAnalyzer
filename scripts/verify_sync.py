@@ -33,7 +33,12 @@ from walkability_analyzer.sensor_processing import (  # noqa: E402
     clean_sensor_data, compute_acceleration_magnitude, compute_gps_features, detect_stomps, detect_weird_segments,
     extract_walking_segment, gait,
 )
-from walkability_analyzer.video_processing.sync import clap_energy, detect_claps_detailed, extract_audio_from_video  # noqa: E402
+from walkability_analyzer.sensor_processing.anchors import (  # noqa: E402
+    apply_override, load_override, onset_delta, resolve_anchors, stomp_candidates,
+)
+from walkability_analyzer.video_processing.sync import (  # noqa: E402
+    clap_energy, detect_claps_detailed, extract_audio_from_video, video_walk_onset,
+)
 
 
 def frame_sheet(video: Path, t_from: float, t_to: float, step: float, out: Path, label: str, cols: int = 8) -> None:
@@ -93,30 +98,37 @@ def run(folder: Path, output: Path | None = None, clap_start: float | None = Non
     df = compute_gps_features(df)
     t = df.index.to_numpy(dtype=float)
     dt = np.diff(t)
-    ts0, ts1 = detect_stomps(df["acc_mag"], fs, SENSOR_CONFIG)
+    video, delta, claps = rd.video_path, None, None
+    claps = detect_claps_detailed(video, VIDEO_CONFIG) if video else None
+    d_onset = None
+    if claps and (claps["t_start"] is not None or claps["t_end"] is not None):
+        d_onset = onset_delta(df["acc_mag"], fs, video_walk_onset(video, claps["t_start"] or 0.0))
+    anchor = resolve_anchors(stomp_candidates(df["acc_mag"], fs, SENSOR_CONFIG), (claps or {}).get("t_start"),
+                             (claps or {}).get("t_end"), SENSOR_CONFIG, d_onset, (claps or {}).get("end_audio_candidates"))
+    anchor = apply_override(anchor, load_override(folder), (claps or {}).get("t_start"), (claps or {}).get("t_end"))
+    ts0, ts1, delta = anchor["t_stomp_start"], anchor["t_stomp_end"], anchor["delta"]
     res["iphone"] = {
         "file": rec.recording_id, "fs_hz": round(fs, 3), "duration_s": round(float(t[-1]), 3),
         "start_wallclock": str(df["timestamp"].iloc[0]) if "timestamp" in df else None,
         "dt_median_ms": round(1000 * float(np.median(dt)), 2), "gaps_over_50ms": int((dt > 0.05).sum()),
         "stomp_start_s": ts0, "stomp_end_s": ts1,
-        "stomp_start_in_window": bool(ts0 is not None and ts0 - t[0] <= SENSOR_CONFIG.stomp_search_window_start),
-        "stomp_end_in_window": bool(ts1 is not None and t[-1] - ts1 <= SENSOR_CONFIG.stomp_search_window_end),
+        "walk_start_source": anchor["start_source"], "walk_end_source": anchor["end_source"],
     }
+    res["anchor"] = {k: v for k, v in anchor.items() if k != "candidates"}
+    res["anchor"]["stomp_candidates"] = anchor["candidates"]
 
     # ---- video: claps -----------------------------------------------------------------------------
-    video, delta, claps = rd.video_path, None, None
     res["video"] = {"file": video.name if video else None}
     if video:
-        claps = detect_claps_detailed(video, VIDEO_CONFIG)
         v = res["video"]
         v["claps"] = claps
-        if claps["t_start"] is not None and ts0 is not None:
-            delta = claps["t_start"] - ts0
-            v["delta_start_anchor_s"] = round(delta, 3)  # t_v = t + delta
+        if delta is not None:
+            v["delta_s"] = round(delta, 3)  # t_v = t + delta
+            v["anchor_method"] = anchor["method"]
             v["phone_end_on_video_s"] = round(float(t[-1]) + delta, 2)
             v["phone_covers_end_clap"] = bool(claps["t_end"] is not None and claps["t_end"] - delta <= t[-1])
-            if v["phone_covers_end_clap"] and res["iphone"]["stomp_end_in_window"]:
-                v["end_pair_drift_s"] = round((claps["t_end"] - claps["t_start"]) - (ts1 - ts0), 3)
+            if anchor["drift_s"] is not None:
+                v["end_pair_drift_s"] = anchor["drift_s"]
         for key, ref in (("start", clap_start), ("end", clap_end)):
             if ref is not None and claps.get(f"t_{key}") is not None:
                 v[f"reference_clap_{key}_s"] = ref
@@ -173,11 +185,15 @@ def _figure(res, out_dir: Path, video, claps, delta, ts0, sc) -> None:
         ax[0, 0].plot(te, E, lw=.5)
         ax[0, 0].axhline(claps["threshold"], color="k", ls="--", lw=.8, label="μ_E + 5σ_E")
         for k, c in (("start", "g"), ("end", "r")):
-            ax[0, 0].axvline(claps[f"t_{k}"], color=c, ls=":", label=f"{k} clap {claps[f't_{k}']:.2f} s")
+            if claps.get(f"t_{k}") is not None:
+                ax[0, 0].axvline(claps[f"t_{k}"], color=c, ls=":", label=f"{k} clap {claps[f't_{k}']:.2f} s")
         ax[0, 0].set_title(f"Audio energy, high-pass {VIDEO_CONFIG.clap_highpass_hz:.0f} Hz (25 ms / 10 ms)")
         ax[0, 0].set_xlabel("video time t_v [s]"); ax[0, 0].legend(fontsize=8)
         for a, k in ((ax[0, 1], "start"), (ax[1, 0], "end")):
             tc = claps[f"t_{k}"]
+            if tc is None:
+                a.set_title(f"{k} clap: not detected / not visually confirmed")
+                continue
             w = (te > tc - 3) & (te < tc + 3)
             a.plot(te[w], E[w], lw=1)
             a.axvline(tc, color="r", ls=":", label=f"detected {tc:.2f} s")

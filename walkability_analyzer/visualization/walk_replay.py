@@ -270,6 +270,10 @@ def _parameters() -> List[List[str]]:
         ["Walking change", f"|Δv| > {s.speed_change_threshold:g} m/s within {s.speed_change_window_s:g} s", "anomalies.detect_walking_changes"],
         ["Clap detection", f"high-pass {v.clap_highpass_hz:g} Hz, 25 ms / 10 ms RMS, strongest frame in the first/last "
                            f"{v.clap_search_window_start:g} s above μ_E + {v.clap_energy_threshold_multiplier:g}σ_E", "detect_claps_detailed"],
+        ["Clap visual check", (f"hands converge (optical flow ≥ {v.clap_visual_min_convergence:g} frame widths/s, camera steady) "
+                               f"{v.clap_visual_window_before_s:g} s before to {v.clap_visual_window_after_s:g} s after the sound, "
+                               f"strongest of ≤ {v.clap_max_candidates} candidates"
+                               if v.clap_visual_check else "off"), "clap_visual.visual_clap_check"],
     ]
 
 
@@ -437,10 +441,12 @@ def build_walk_data(*, route_data, recording, walking_segment: pd.DataFrame, ste
             polar["speed_check"] = {k: sc[k] for k in ("best_lag_s", "r_best", "r_at_zero")}
 
     gopro: Dict[str, Any] = {"available": False}
+    anchor = (clap_info or {}).get("anchor") or {}
     if video is not None and video.get("playable"):
         delta = None
         if time_sync is not None:
             delta = time_sync.sensor_to_video(float(t_start)) - float(t_start)
+        anchor_t = anchor.get("t_stomp_end") if anchor.get("method") == "end pair" else t_start
         gopro = {
             "available": True,
             "file": Path(video["source"]).name,
@@ -449,9 +455,10 @@ def build_walk_data(*, route_data, recording, walking_segment: pd.DataFrame, ste
             "codec": video.get("codec"), "width": video.get("width"), "height": video.get("height"),
             "fps": _num(video.get("fps"), nd=3), "duration_s": _num(video.get("duration_s"), nd=2),
             "thumbs": video.get("thumbs"),
-            "sync": {"method": "stomp-clap (start anchor)" if delta is not None else "none",
+            "sync": {"method": f"stomp-clap, {anchor.get('method', 'start pair')}" if delta is not None else "none",
                      "delta_s": _num(delta, nd=3),
-                     "anchor_sensor_s": _num(t_start, nd=3) if delta is not None else None,
+                     "anchor_sensor_s": _num(anchor_t, nd=3) if delta is not None else None,
+                     "drift_check_s": anchor.get("drift_s"),
                      "suspect": bool(time_sync is not None and abs(time_sync.a - 1.0) > 0.01),
                      "pipeline_a": _num(getattr(time_sync, "a", None), nd=5),
                      "pipeline_b": _num(getattr(time_sync, "b", None), nd=3),
@@ -460,7 +467,12 @@ def build_walk_data(*, route_data, recording, walking_segment: pd.DataFrame, ste
                      "clap_start_ratio": _num((clap_info or {}).get("start_energy_ratio"), nd=2),
                      "clap_end_ratio": _num((clap_info or {}).get("end_energy_ratio"), nd=2),
                      "clap_method": (clap_info or {}).get("method"),
-                     "clap_highpass_hz": (clap_info or {}).get("highpass_hz")},
+                     "clap_highpass_hz": (clap_info or {}).get("highpass_hz"),
+                     **{f"clap_{k}_visual": {"confirmed": (clap_info or {}).get(f"{k}_visual_confirmed"),
+                                             "t_hands": _num(((clap_info or {}).get(f"{k}_visual") or {}).get("t_hands"), nd=3),
+                                             "lag_s": _num(((clap_info or {}).get(f"{k}_visual") or {}).get("lag_s"), nd=3),
+                                             "candidates": len((clap_info or {}).get(f"{k}_visual_checks") or [])}
+                        for k in ("start", "end")}},
         }
 
     gps_ok = {"latitude", "longitude"} <= set(seg.columns) and seg["latitude"].notna().any()
@@ -492,17 +504,45 @@ def build_walk_data(*, route_data, recording, walking_segment: pd.DataFrame, ste
     data["track"] = _track(seg, t0, t1, events)
     data["config"] = _config(owi, cfg)
     data["summary"] = _summary(metrics, owi, physio_result, events, seg)
-    stomps_found = abs(float(t_start) - float(recording.df.index[0])) > 1e-6 or abs(float(t_end) - float(recording.df.index[-1])) > 1e-6
+    if anchor:
+        data["meta"]["walk_start_source"], data["meta"]["walk_end_source"] = anchor.get("start_source"), anchor.get("end_source")
+        stomps_found = "stomp" in (anchor.get("start_source"), anchor.get("end_source"))
+    else:
+        stomps_found = abs(float(t_start) - float(recording.df.index[0])) > 1e-6 or abs(float(t_end) - float(recording.df.index[-1])) > 1e-6
     data["warnings"] = _warnings(data, fs, stomps_found, video, time_sync)
     t_rec0, t_rec1 = float(recording.df.index[0]), float(recording.df.index[-1])
-    if stomps_found and t_start - t_rec0 > SENSOR_CONFIG.stomp_search_window_start:
-        data["warnings"].append(f"Start stomp not found in the first {SENSOR_CONFIG.stomp_search_window_start:g} s — the first strong "
-                                f"peak at {t_start:.2f} s was used; verify it visually.")
-    if stomps_found and t_rec1 - t_end > SENSOR_CONFIG.stomp_search_window_end:
-        data["warnings"].append(f"End stomp not found in the last {SENSOR_CONFIG.stomp_search_window_end:g} s of the phone recording — "
-                                f"the last strong peak at {t_end:.2f} s ends the walking segment (it may be the phone being "
-                                "taken out of the pocket).")
+    src_txt = {"clap": "placed from the video clap via Δ (no distinct stomp in the IMU)",
+               "recording edge": "set to the edge of the phone recording (no stomp found)"}
+    for k, t_k in (("start", t_start), ("end", t_end)):
+        if anchor.get(f"{k}_source") in src_txt:
+            data["warnings"].append(f"Walk {k} at {t_k:.2f} s {src_txt[anchor[f'{k}_source']]}.")
+    if anchor.get("method") == "manual override" or anchor.get("automatic"):
+        auto = anchor.get("automatic") or {}
+        data["warnings"].append(
+            f"MANUAL sync correction (sync_override.json): Δ = {anchor['delta']:+.3f} s, walk {t_start:.2f}–{t_end:.2f} s"
+            + (f"; automatic result was {auto.get('method')}, Δ = {auto['delta']:+.3f} s" if auto.get("delta") is not None else "")
+            + (f". Note: {anchor['override_note']}" if anchor.get("override_note") else "."))
+    elif anchor.get("method") in ("start pair", "end pair"):
+        data["warnings"].append(f"Video aligned from a single stomp-clap pair ({anchor['method']}); the second pair was not "
+                                "recorded or did not match, so clock drift could not be checked.")
+    elif anchor.get("drift_s") is not None:
+        data["warnings"].append(f"Alignment verified by both stomp-clap pairs: their intervals differ by "
+                                f"{1000 * anchor['drift_s']:+.0f} ms over the walk.")
+    elif str(anchor.get("method", "")).startswith("walking onset"):
+        data["warnings"].append(f"APPROXIMATE video alignment (Δ = {anchor['delta']:+.2f} s, about ±1 s): no stomp could be "
+                                "matched to the clap, so Δ comes from the walking onset in the video and the IMU. Do not "
+                                "interpret events shorter than a few seconds against the video.")
+    elif anchor and anchor.get("delta") is None and video is not None:
+        data["warnings"].append("No stomp-clap pair could be matched — the video is not aligned to the sensors.")
+    for r in anchor.get("rejected", []):
+        data["warnings"].append(f"Rejected stomp-clap anchor: {r}.")
     gs = data["sources"]["gopro"].get("sync", {})
+    for k in ("start", "end"):
+        vis = gs.get(f"clap_{k}_visual") or {}
+        if vis.get("confirmed") is False:
+            data["warnings"].append(f"{k.capitalize()} clap: none of the {vis['candidates']} audio candidate(s) coincides with the hands "
+                                    "meeting in the video — " + ("no start anchor, the video is not synchronized." if k == "start" and
+                                                                  gs.get("clap_start_s") is None else "check the clap frames visually."))
     if gs.get("delta_s") is not None and gs.get("clap_end_s") is not None and gs["clap_end_s"] - gs["delta_s"] > t_rec1:
         data["warnings"].append(f"The end clap (video {gs['clap_end_s']:.2f} s = sensor {gs['clap_end_s'] - gs['delta_s']:.2f} s) occurs after "
                                 f"the phone stopped recording ({t_rec1:.2f} s) — no end anchor, so clock drift cannot be estimated "

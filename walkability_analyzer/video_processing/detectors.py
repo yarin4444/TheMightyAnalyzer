@@ -22,16 +22,36 @@ def brightness_detector(frame: np.ndarray) -> Dict[str, float]:
 
 
 def crosswalk_detector(frame: np.ndarray) -> Dict[str, float]:
-    """Detect crosswalk white-stripe patterns using colour masking + Hough lines."""
-    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, (0, 0, 180), (180, 40, 255))
-    edges = cv2.Canny(mask, 50, 150)
-    lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=80, minLineLength=80, maxLineGap=15)
-    if lines is None:
-        return {"crosswalk_confidence": 0.0, "crosswalk_detected": 0}
-    horizontal = [line for line in lines if abs(int(line[0][1]) - int(line[0][3])) < 20]
-    conf = round(min(1.0, len(horizontal) / 6.0), 3)
-    return {"crosswalk_confidence": conf, "crosswalk_detected": int(conf >= 0.4)}
+    """Zebra crossing on the ground ahead: >= 3 wide white bands alternating with dark bands.
+
+    Ground region = lower 45 % of the frame, central 70 % of the width (chest camera). A row is 'white' when at least
+    half of it is bright and unsaturated paint, 'dark' when less than a fifth is. The earlier colour + Hough-line rule
+    fired on 80 % of the P04 frames (sunlit pavement, walls, kerbs); this band test needs the stripe rhythm itself.
+    """
+    h, w = frame.shape[:2]
+    roi = frame[int(0.55 * h):, int(0.15 * w):int(0.85 * w)]
+    roi = cv2.resize(roi, (240, max(8, int(240 * roi.shape[0] / roi.shape[1]))), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    v_thr = max(170.0, float(np.percentile(hsv[..., 2], 80)))
+    white = (hsv[..., 2] >= v_thr) & (hsv[..., 1] <= 45)
+    frac = white.mean(axis=1)
+    state = np.where(frac >= 0.5, 1, np.where(frac <= 0.2, -1, 0))
+    bands, prev, run = [], 0, 0
+    for s in state:  # run-length bands of white (1) and dark (-1), ignoring ambiguous rows
+        if s == 0:
+            continue
+        if s == prev:
+            run += 1
+        else:
+            if prev and run >= 2:
+                bands.append(prev)
+            prev, run = s, 1
+    if prev and run >= 2:
+        bands.append(prev)
+    alternations = sum(1 for a, b in zip(bands, bands[1:]) if a != b)
+    n_white = sum(1 for b in bands if b == 1)
+    conf = round(min(1.0, min(n_white, alternations / 2) / 3.0), 3)
+    return {"crosswalk_confidence": conf, "crosswalk_detected": int(n_white >= 3 and alternations >= 5)}
 
 
 def crowd_detector(frame: np.ndarray, _subtractor_cache: dict = {}) -> Dict[str, float]:
