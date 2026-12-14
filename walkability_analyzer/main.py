@@ -195,6 +195,14 @@ def process_recording(
     
     # Detect weird segments
     annotations = detect_weird_segments(walking_segment, SENSOR_CONFIG)
+    # standing still around the stomp-clap at the start/end is part of the protocol, not a walking event
+    margin = SENSOR_CONFIG.slowdown_edge_margin_s
+    n_protocol = sum(a.segment_type == "stop" and (a.start_time < t_start + margin or a.end_time > t_end - margin)
+                     for a in annotations)
+    annotations = [a for a in annotations if not (a.segment_type == "stop" and
+                                                  (a.start_time < t_start + margin or a.end_time > t_end - margin))]
+    if n_protocol:
+        logger.info(f"{n_protocol} stop(s) within {margin:g} s of the walk start/end excluded (protocol pause)")
     
     # GPS-detected stops are kept only if the IMU also shows reduced stepping
     for ann in annotations:
@@ -236,6 +244,7 @@ def process_recording(
         num_steps_magnitude_detector=len(legacy_steps),
         num_slowdowns_confirmed=sum(r["confirmed"] for r in reductions),
         num_gps_speed_artifacts=sum(not r["confirmed"] for r in reductions),
+        num_protocol_pauses_excluded=n_protocol,
     )
     
     # Process video if requested and available

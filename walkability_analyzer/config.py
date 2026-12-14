@@ -66,7 +66,7 @@ class SensorConfig:
     slowdown_median_window_s: float = 2.0
     slowdown_rel_threshold: float = 0.7  # local minimum <= 0.7 x segment mean speed
     slowdown_min_separation_s: float = 5.0
-    slowdown_edge_margin_s: float = 5.0  # ignore candidates near the start/end stomps
+    slowdown_edge_margin_s: float = 10.0  # ignore stops/slowdowns this close to the walk start/end (protocol pause; pilot: up to 9 s)
     slowdown_confirm_window_s: float = 3.0  # +- window for IMU step rate / RMS
     slowdown_confirm_ratio: float = 0.8  # confirmed if IMU step rate <= 0.8 x segment rate
     slowdown_confirm_rms_ratio: float = 0.7  # ... or vertical-acceleration RMS <= 0.7 x segment RMS

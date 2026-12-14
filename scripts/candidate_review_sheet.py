@@ -41,7 +41,9 @@ def candidates(d: dict) -> list:
                      "kind": "GNSS slowdown" if is_red else f"GNSS stop ({e['t1'] - e['t0']:.1f} s)",
                      "speed": f"{x['speed']:.2f} ({100 * x['speed_ratio']:.0f}%)" if is_red else "< 0.3",
                      "step_rate_pct": round(100 * x["step_rate_ratio"]), "rms_pct": round(100 * x["rms_ratio"]),
-                     "supported": bool(x.get("confirmed"))})
+                     "supported": bool(x.get("confirmed")),
+                     # RMS-only support (step rate unchanged) proved weak in the pilot video review
+                     "basis": ("" if not x.get("confirmed") else "step rate" if x["step_rate_ratio"] <= 0.8 else "RMS only")})
     return sorted(out, key=lambda c: c["t"])
 
 
@@ -55,7 +57,7 @@ def build(report: Path, draft: dict, rater: str) -> Path:
         rows.append(
             f"<tr data-id='{t:.1f}'><td>{i}</td><td>{html.escape(c['kind'])}</td><td>{t:.1f}</td><td>{tv}</td>"
             f"<td>{c['speed']}</td><td>{c['step_rate_pct']}%</td>"
-            f"<td>{c['rms_pct']}%</td><td>{'supported' if c['supported'] else 'not supported'}</td>"
+            f"<td>{c['rms_pct']}%</td><td>{'supported (' + c['basis'] + ')' if c['supported'] else 'not supported'}</td>"
             f"<td><a href='{html.escape(report.name)}#tab=timeline&t={t - 5:.1f}&w=20' target='replay'>open ▶</a></td>"
             f"<td class='draft'>{html.escape(draft.get(f'{t:.0f}', ''))}</td>"
             "<td><select><option value=''>—</option>" + "".join(f"<option>{c}</option>" for c in CLASSES) + "</select></td>"

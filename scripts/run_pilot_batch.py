@@ -118,6 +118,7 @@ def stage_summary(folders, out: Path) -> None:
                 "stops_imu_supported": sm.get("stops"), "stop_fraction_pct": sm.get("stop_fraction"),
                 "gnss_candidates": len(cl),
                 "imu_supported": sum(c["supported"] for c in cl),
+                "imu_supported_rms_only": sum(c["basis"] == "RMS only" for c in cl),
                 "imu_not_supported": sum(not c["supported"] for c in cl),
                 "hr_spikes": sum(e["type"] == "hr_spike" for e in ev),
                 "hr_mean": sm.get("hr_mean"), "hr_baseline": sm.get("hr_baseline"),
@@ -129,7 +130,7 @@ def stage_summary(folders, out: Path) -> None:
                 cands.append({"recording": f.name, "kind": c["kind"], "sensor_t_s": round(c["t"], 1),
                               "video_t_s": round(c["t"] + delta, 1) if delta is not None else None,
                               "gnss_speed_ms": c["speed"], "imu_step_rate_pct": c["step_rate_pct"],
-                              "imu_rms_pct": c["rms_pct"], "imu_check": "supported" if c["supported"] else "not supported",
+                              "imu_rms_pct": c["rms_pct"], "imu_check": f"supported ({c['basis']})" if c["supported"] else "not supported",
                               "analyst_class": "", "notes": ""})
         rows.append(r)
     pd.DataFrame(rows).to_csv(out / "series_summary.csv", index=False, encoding="utf-8-sig")
